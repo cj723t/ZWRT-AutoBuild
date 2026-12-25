@@ -1,0 +1,115 @@
+name: Build G7615 + RNDIS
+
+# 只编 G7615（ZX279132）一台，并在镜像里内置 USB RNDIS 相关 kmod。
+# 由 fork 仓库的 push 触发，也可在 Actions 页面手动 Run workflow。
+on:
+  push:
+    paths:
+      - '.github/workflows/rndis-g7615.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/lib/android /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get clean
+          df -h /
+
+      - name: 安装编译依赖
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure* 2>/dev/null || true
+          sudo apt-get update -y || (sleep 15 && sudo apt-get update -y)
+          sudo apt-get install -y ack asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim \
+            wget xmlto xxd zlib1g-dev zstd
+
+      - name: 拉取 ZWRT 源码
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch next https://github.com/fxfall/ZWRT.git zwrt
+          cd zwrt
+          git rev-parse HEAD | tee "$GITHUB_ENV" | sed 's/^/UPSTREAM_SHA=/' > /dev/null
+          echo "UPSTREAM_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: 初始化 feeds
+        run: |
+          set -euo pipefail
+          cd zwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 写入配置（含 RNDIS kmod）
+        run: |
+          set -euo pipefail
+          cd zwrt
+          {
+            echo 'CONFIG_TARGET_zte=y'
+            echo 'CONFIG_TARGET_zte_zx279133=y'
+            echo 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615=y'
+            echo 'CONFIG_TARGET_ROOTFS_SQUASHFS=y'
+            echo 'CONFIG_TARGET_ROOTFS_INITRAMFS=y'
+            echo 'CONFIG_TARGET_IMAGES_GZIP=y'
+            echo 'CONFIG_LUCI_LANG_zh_Hans=y'
+            echo 'CONFIG_PACKAGE_luci=y'
+            echo 'CONFIG_PACKAGE_kmod-usb-net=y'
+            echo 'CONFIG_PACKAGE_kmod-usb-net-rndis=y'
+            echo 'CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y'
+            echo 'CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y'
+          } > .config
+          make defconfig
+          echo '--- 关键配置校验 ---'
+          for k in CONFIG_PACKAGE_kmod-usb-net-rndis CONFIG_PACKAGE_kmod-usb-net-cdc-ether CONFIG_PACKAGE_kmod-usb-net-cdc-ncm; do
+            grep -q "^$k=y" .config || { echo "::error::$k 未生效，构建终止"; exit 1; }
+          done
+          grep -E '^CONFIG_PACKAGE_kmod-usb-net' .config || true
+          grep -E '^CONFIG_USB_USBNET' .config || true
+
+      - name: 下载源码包
+        run: cd zwrt && make download -j8
+
+      - name: 编译固件
+        run: |
+          cd zwrt
+          make -j4 || { echo '::warning::并行编译失败，改用单线程重试'; make -j1 V=s; }
+
+      - name: 收集产物
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          ls -lh zwrt/bin/targets/zte/zx279133/ || true
+          cp zwrt/bin/targets/zte/zx279133/*squashfs-sysupgrade.bin out/ 2>/dev/null || true
+          cp zwrt/bin/targets/zte/zx279133/*initramfs* out/ 2>/dev/null || true
+          cp zwrt/bin/targets/zte/zx279133/*.manifest out/ 2>/dev/null || true
+          cp zwrt/.config out/config.txt 2>/dev/null || true
+          ls -lh out
+          test -n "$(ls out/*.bin 2>/dev/null)" || { echo '::error::未找到任何固件产物'; exit 1; }
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-g7615-rndis
+          path: out/*
+          if-no-files-found: error
+
+      - name: 发布 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="g7615-rndis-$(TZ=Asia/Shanghai date +%y%m%d-%H%M)"
+          gh release create "$TAG" out/* \
+            --title "G7615 + RNDIS $TAG" \
+            --notes "机型 zte_g7615（ZX279132），上游 fxfall/ZWRT@${UPSTREAM_SHA}，内置 kmod-usb-net / -rndis / -cdc-ether / -cdc-ncm。刷入前请先备份原厂分区。"
