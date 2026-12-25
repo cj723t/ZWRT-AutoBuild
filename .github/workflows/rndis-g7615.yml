@@ -1,7 +1,6 @@
 name: Build G7615 + RNDIS
 
 # 只编 G7615（ZX279132）一台，并在镜像里内置 USB RNDIS 相关 kmod。
-# 由 fork 仓库的 push 触发，也可在 Actions 页面手动 Run workflow。
 on:
   push:
     paths:
@@ -18,16 +17,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: 建草稿 Release（心跳标记，用于确认任务已启动）
-        run: |
-          set -euo pipefail
-          STAMP=$(TZ=Asia/Shanghai date +%y%m%d-%H%M)
-          echo "TAG=g7615-rndis-$STAMP" >> "$GITHUB_ENV"
-          gh release create "g7615-rndis-$STAMP" --draft \
-            --title "G7615 + RNDIS $STAMP" \
-            --notes "构建中（启动于 $(date -u +%FT%TZ)）" \
-            || gh release edit "g7615-rndis-$STAMP" --notes "构建中（启动于 $(date -u +%FT%TZ)）"
-
       - name: 释放磁盘空间
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL \
@@ -108,16 +97,35 @@ jobs:
           ls -lh out
           test -n "$(ls out/*.bin 2>/dev/null)" || { echo '::error::未找到任何固件产物'; exit 1; }
 
-      - name: 上传构建产物
+      - name: 上传构建产物（Actions artifact）
         uses: actions/upload-artifact@v4
         with:
           name: zwrt-g7615-rndis
           path: out/*
           if-no-files-found: error
 
-      - name: 发布 Release
+      - name: 上传到公开图床并写入运行摘要
+        if: always()
         run: |
-          set -euo pipefail
-          gh release upload "$TAG" out/* --clobber
-          gh release edit "$TAG" --draft=false \
-            --notes "机型 zte_g7615（ZX279132），上游 fxfall/ZWRT@${UPSTREAM_SHA}，内置 kmod-usb-net / -rndis / -cdc-ether / -cdc-ncm。刷入前请先备份原厂分区。"
+          set -uo pipefail
+          echo '## 构建产物' >> "$GITHUB_STEP_SUMMARY"
+          echo "上游 commit: ${UPSTREAM_SHA:-unknown}" >> "$GITHUB_STEP_SUMMARY"
+          for f in out/*.bin; do
+            [ -f "$f" ] || continue
+            echo "- $(basename "$f") $(stat -c%s "$f") bytes  sha256=$(sha256sum "$f" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+            URL=$(curl -sS --max-time 300 -F 'reqtype=fileupload' -F "fileToUpload=@$f" https://catbox.moe/user/api.php || true)
+            case "$URL" in
+              http*) echo "  - catbox: $URL" >> "$GITHUB_STEP_SUMMARY" ;;
+              *) URL2=$(curl -sS --max-time 300 -H 'User-Agent: Mozilla/5.0' -F "file=@$f" https://0x0.st || true)
+                 case "$URL2" in http*) echo "  - 0x0: $URL2" >> "$GITHUB_STEP_SUMMARY" ;; *) echo "  - 外传失败: $URL | $URL2" >> "$GITHUB_STEP_SUMMARY" ;; esac ;;
+            esac
+          done
+
+      - name: 发布 Release
+        continue-on-error: true
+        run: |
+          TAG="g7615-rndis-$(TZ=Asia/Shanghai date +%y%m%d-%H%M)"
+          gh release create "$TAG" out/* \
+            --title "G7615 + RNDIS $TAG" \
+            --notes "机型 zte_g7615（ZX279132），上游 fxfall/ZWRT@${UPSTREAM_SHA}，内置 kmod-usb-net / -rndis / -cdc-ether / -cdc-ncm。" \
+            || echo '::warning::Release 发布失败（可能是仓库 GITHUB_TOKEN 只有读权限），产物见 artifact 与运行摘要'
