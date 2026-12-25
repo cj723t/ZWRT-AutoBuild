@@ -1,0 +1,64 @@
+name: Publish G7615 Firmware
+
+on:
+  push:
+    paths:
+      - '.github/workflows/publish-g7615.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Download built artifact from run 51810859335
+        uses: actions/download-artifact@v4
+        with:
+          name: zwrt-g7615-rndis
+          path: out
+          run-id: 51810859335
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+
+      - name: Inspect files
+        run: |
+          set -x
+          ls -lR out || true
+          find out -type f -print0 | xargs -0 -r sha256sum || true
+
+      - name: Upload to filebin (fixed bin name = predictable URL)
+        run: |
+          set -u
+          BIN="g7615-zwrt-rndis"
+          find out -type f \( -name '*.bin' -o -name '*.itb' -o -name '*.gz' -o -name '*.manifest' -o -name '*.config' -o -name '*.tar' \) -size +1k | while read -r f; do
+            n=$(basename "$f")
+            code=000
+            for i in 1 2 3 4 5; do
+              code=$(curl -sS -m 900 -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$f" -H "filename: $n" "https://filebin.net/$BIN/$n" 2>/dev/null || echo 000)
+              echo "filebin $n try$i -> $code"
+              [ "$code" = "201" ] && break
+              sleep 15
+            done
+            echo "$n => https://filebin.net/$BIN/$n (http $code)"
+          done
+
+      - name: Verify public listing
+        run: |
+          curl -sS -m 60 "https://filebin.net/g7615-zwrt-rndis" | grep -oE 'data-filename="[^"]+"|g7615[^"<> ]{0,40}\.(bin|itb|gz|manifest)' | sort -u | head -30 || true
+
+      - name: Write summary
+        run: |
+          {
+            echo "### G7615 RNDIS 固件已发布"
+            echo ""
+            echo "下载页：https://filebin.net/g7615-zwrt-rndis"
+            echo ""
+            echo '```'
+            find out -type f -printf '%s\t%p\n' 2>/dev/null || true
+            find out -type f -print0 | xargs -0 -r sha256sum || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
