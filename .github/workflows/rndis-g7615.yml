@@ -15,7 +15,19 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 330
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
+      - name: 建草稿 Release（心跳标记，用于确认任务已启动）
+        run: |
+          set -euo pipefail
+          STAMP=$(TZ=Asia/Shanghai date +%y%m%d-%H%M)
+          echo "TAG=g7615-rndis-$STAMP" >> "$GITHUB_ENV"
+          gh release create "g7615-rndis-$STAMP" --draft \
+            --title "G7615 + RNDIS $STAMP" \
+            --notes "构建中（启动于 $(date -u +%FT%TZ)）" \
+            || gh release edit "g7615-rndis-$STAMP" --notes "构建中（启动于 $(date -u +%FT%TZ)）"
+
       - name: 释放磁盘空间
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL \
@@ -104,11 +116,8 @@ jobs:
           if-no-files-found: error
 
       - name: 发布 Release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="g7615-rndis-$(TZ=Asia/Shanghai date +%y%m%d-%H%M)"
-          gh release create "$TAG" out/* \
-            --title "G7615 + RNDIS $TAG" \
+          gh release upload "$TAG" out/* --clobber
+          gh release edit "$TAG" --draft=false \
             --notes "机型 zte_g7615（ZX279132），上游 fxfall/ZWRT@${UPSTREAM_SHA}，内置 kmod-usb-net / -rndis / -cdc-ether / -cdc-ncm。刷入前请先备份原厂分区。"
