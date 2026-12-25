@@ -41,7 +41,6 @@ jobs:
           set -euo pipefail
           git clone --depth 1 --branch next https://github.com/fxfall/ZWRT.git zwrt
           cd zwrt
-          git rev-parse HEAD | tee "$GITHUB_ENV" | sed 's/^/UPSTREAM_SHA=/' > /dev/null
           echo "UPSTREAM_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: 初始化 feeds
