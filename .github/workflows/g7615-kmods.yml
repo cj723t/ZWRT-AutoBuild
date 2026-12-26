@@ -1,0 +1,148 @@
+name: Build G7615 USB kmod ipk
+
+on:
+  push:
+    paths:
+      - '.github/workflows/g7615-kmods.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEVICE: zte_g7615
+  UPSTREAM_REPO: https://github.com/fxfall/ZWRT.git
+  UPSTREAM_REF: next
+  FILEBIN_BIN: g7615-kmods
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get clean || true
+          df -h /
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev rsync unzip zlib1g-dev file wget zstd cpio libelf-dev python3
+
+      - name: Clone ZWRT source
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" zwrt
+          echo "UPSTREAM_SHA=$(git -C zwrt rev-parse HEAD)" >> "$GITHUB_ENV"
+          git -C zwrt log -1 --format=%H%n%ci
+
+      - name: Write kmod config
+        run: |
+          set -euo pipefail
+          cd zwrt
+          grep -nE 'CONFIG_USB=|CONFIG_USB_XHCI_HCD|CONFIG_USB_EHCI|CONFIG_USB_USBNET' target/linux/zte/zx279133/config-7.3 | head -20 || true
+          {
+            echo 'CONFIG_TARGET_zte=y'
+            echo 'CONFIG_TARGET_zte_zx279133=y'
+            echo "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
+            echo '# CONFIG_RUBY_ENABLE_YJIT is not set'
+          } > .config
+          for k in kmod-mii kmod-lib-crc32c kmod-usb-core kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm kmod-usb-storage kmod-usb-storage-uas kmod-scsi-core; do
+            echo "CONFIG_PACKAGE_${k}=y" >> .config
+          done
+          make defconfig
+          echo '--- selected kmods in .config ---'
+          grep -E '^CONFIG_PACKAGE_kmod-(mii|lib-crc32c|usb|scsi)' .config || true
+          echo '--- effective kernel USB symbols ---'
+          grep -E '^CONFIG_(MII|USB_USBNET|USB_NET_RNDIS_HOST|USB_NET_CDCETHER|USB_NET_CDC_NCM|USB_STORAGE|USB_UAS)=' .config || echo 'none yet (kernel config merges at build time)'
+          : > /tmp/kmods.txt
+          for k in kmod-mii kmod-usb-core kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm kmod-usb-storage kmod-usb-storage-uas; do
+            if grep -q "^CONFIG_PACKAGE_${k}=y$" .config; then
+              echo "OK   ${k}" | tee -a /tmp/kmods.txt
+            else
+              echo "MISS ${k}" | tee -a /tmp/kmods.txt
+            fi
+          done
+
+      - name: Build kernel and kmod packages
+        run: |
+          cd zwrt
+          make -j$(nproc) package/kernel/linux/compile || {
+            echo 'first pass failed, retry with V=s'
+            make -j2 package/kernel/linux/compile V=s
+          }
+
+      - name: Collect ipk files
+        if: always()
+        run: |
+          set +e
+          mkdir -p out
+          echo '--- bin/targets ---'
+          find zwrt/bin -maxdepth 4 -type d | head -40
+          echo '--- ipk count ---'
+          find zwrt/bin -name '*.ipk' | wc -l
+          find zwrt/bin -name '*.ipk' -exec cp {} out/ \;
+          find zwrt/bin -name '*.apk' -exec cp {} out/ \; 2>/dev/null
+          ls -lh out
+          cp zwrt/.config out/config.txt 2>/dev/null
+          cp /tmp/kmods.txt out/kmod-list.txt 2>/dev/null
+          KC=$(ls zwrt/build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -1)
+          if [ -n "$KC" ]; then
+            cp "$KC" out/kernel-config.txt
+            grep -E '^CONFIG_(MII|USB|USB_USBNET|USB_NET_RNDIS_HOST|USB_NET_CDCETHER|USB_NET_CDC_NCM|USB_STORAGE|USB_UAS)=' "$KC" | grep -E 'MII|USBNET|RNDIS|CDCETHER|CDC_NCM|USB_STORAGE|USB_UAS' || true
+          fi
+          for f in out/*.ipk; do
+            [ -f "$f" ] || continue
+            dep=$(ar p "$f" control.tar.gz 2>/dev/null | tar -xzO ./control 2>/dev/null | grep -E '^(Depends|Version|Package):' | tr '\n' ' ')
+            echo "$(basename "$f") :: $dep" >> out/kmod-deps.txt
+          done
+          head -40 out/kmod-deps.txt 2>/dev/null
+          {
+            echo "UPSTREAM_SHA=${UPSTREAM_SHA}"
+            echo "STAMP=$(date +%y%m%d-%H%M)"
+            echo '--- kmod verify ---'
+            cat /tmp/kmods.txt 2>/dev/null
+          } > out/build-info.txt
+          cd out && sha256sum * > SHA256SUMS.txt 2>/dev/null && cat SHA256SUMS.txt
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-g7615-kmods
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish to filebin
+        if: always()
+        run: |
+          set -u
+          cd out 2>/dev/null || exit 0
+          for f in *; do
+            [ -f "$f" ] || continue
+            code=000
+            for i in 1 2 3 4 5; do
+              code=$(curl -sS -m 900 -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$f" -H "filename: $f" "https://filebin.net/${FILEBIN_BIN}/$f" 2>/dev/null || echo 000)
+              echo "filebin $f try$i -> $code"
+              [ "$code" = "201" ] && break
+              sleep 15
+            done
+          done
+          echo "listing: https://filebin.net/${FILEBIN_BIN}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### G7615 USB kmod ipk'
+            echo ''
+            echo "- source fxfall/ZWRT @ ${UPSTREAM_SHA}"
+            echo "- download https://filebin.net/${FILEBIN_BIN}"
+            echo ''
+            echo '```'
+            cat out/build-info.txt 2>/dev/null || echo 'no build-info'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
