@@ -162,7 +162,7 @@ jobs:
           miss=""
           while IFS= read -r pkg; do
             [ -z "$pkg" ] && continue
-            case "$pkg" in -*) continue ;; luci-i18n-*) echo "SKIP ${pkg" "}" ;; esac
+            case "$pkg" in -*) continue ;; luci-i18n-*) echo 'SKIP i18n' | tee -a /tmp/verify.txt; continue ;; esac
             name="$pkg"; opt=0
             case "$pkg" in '?'*) name="${pkg#?}"; opt=1 ;; esac
             if grep -q "^CONFIG_PACKAGE_${name}=y$" .config; then
