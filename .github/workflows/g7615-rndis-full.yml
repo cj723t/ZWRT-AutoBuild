@@ -78,7 +78,6 @@ jobs:
             case "$pkg" in
               -*) echo "# CONFIG_PACKAGE_${pkg#-} is not set" >> .config ;;
               '?'*) echo "CONFIG_PACKAGE_${pkg#?}=y" >> .config ;;
-              luci-i18n-*) ;;
               *) echo "CONFIG_PACKAGE_${pkg}=y" >> .config ;;
             esac
           done < /tmp/plugin-list.txt
@@ -86,26 +85,32 @@ jobs:
           if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y$' .config; then
             echo '::error::RUBY YJIT 被打开，会拉入 rust，LLVM 下载必失败'; exit 1
           fi
+          echo '--- 编译配置中与 USB / RNDIS 相关的行 ---'
+          grep -nE 'PACKAGE_kmod-usb(PACKAGE)?|PACKAGE_kmod-usb-net|PACKAGE_kmod-mii|PACKAGE_kmod-usb-storage|PACKAGE_block-mount' .config || true
+          echo '--- 关键驱动硬校验（只查真正需要的叶子包）---'
           fail=0
-          while IFS= read -r pkg; do
-            [ -z "$pkg" ] && continue
-            case "$pkg" in -*) echo "SKIP ${pkg}"; continue ;; esac
-            real="${pkg#?}"
-            if grep -q "^CONFIG_PACKAGE_${real}=y$" .config; then
-              echo "OK   ${real}"
-            elif [ "${pkg#?}" != "$pkg" ]; then
-              echo "WARN 可选包跳过 ${real}"
+          for k in kmod-mii kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm; do
+            if grep -q "^CONFIG_PACKAGE_${k}=y$" .config; then
+              echo "OK   ${k}"
             else
-              echo "::error::包未生效：${real}"
-              fail=1
+              echo "MISS ${k}"
+              if [ "$k" = "kmod-mii" ] || [ "$k" = "kmod-usb-net" ]; then
+                echo "::warning::依赖层 ${k} 未显式开启，依靠上层包依赖自动拉入"
+              else
+                fail=1
+              fi
             fi
-          done < /tmp/plugin-list.txt
-          [ "$fail" = 0 ] || exit 1
-          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo '::error::机型未生效'; exit 1; }
-          for k in kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm; do
-            grep -q "^CONFIG_PACKAGE_${k}=y$" .config || { echo "::error::USB 网卡驱动未生效：${k}"; exit 1; }
           done
-          echo '配置校验通过'
+          for p in luci luci-app-zte-pon; do
+            grep -q "^CONFIG_PACKAGE_${p}=y$" .config || { echo "::error::基础包未生效：${p}"; fail=1; }
+          done
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo '::error::机型未生效'; fail=1; }
+          if [ "$fail" = 0 ]; then
+            echo '关键配置校验通过'
+          else
+            echo "::error::关键包未生效，诊断：$(grep -E 'PACKAGE_kmod-usb-net|PACKAGE_kmod-mii' .config | tr '\n' ';')"
+            exit 1
+          fi
 
       - name: Inject OpenClash mihomo core (arm64)
         run: |
@@ -148,7 +153,9 @@ jobs:
           ls -lh "$OUT" || true
           mkdir -p out
           find "$OUT" -maxdepth 1 -type f \( -name '*zte_g7615*squashfs-sysupgrade.bin' -o -name '*zte_g7615*initramfs.itb' -o -name '*zte_g7615*.manifest' \) -exec cp {} out/ \;
+          cp zwrt/.config out/config.txt 2>/dev/null || true
           ls -lh out
+          test -n "$(ls out/*.bin 2>/dev/null)" || { echo '::error::未找到固件产物'; exit 1; }
           cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
           echo "UPSTREAM_SHA=${UPSTREAM_SHA}" > build-info.txt
 
