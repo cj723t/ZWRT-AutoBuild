@@ -11,8 +11,6 @@ permissions:
 
 env:
   DEVICE: zte_g7615
-  UPSTREAM_REPO: https://github.com/fxfall/ZWRT.git
-  UPSTREAM_REF: next
   CFG_BASE: https://raw.githubusercontent.com/XL89757/ZWRT-AutoBuild/main
   FILEBIN_BIN: g7615-diag
   TZ: Asia/Shanghai
@@ -20,38 +18,33 @@ env:
 jobs:
   diag:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
-      - name: Free disk
+      - name: All in one diag
+        if: always()
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
-          sudo apt-get clean || true
-          df -h /
-
-      - name: Install build deps
-        run: |
-          sudo apt-get update
+          exec > >(tee /tmp/diag.log) 2>&1
+          set -x
+          date -u
+          df -h / || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo apt-get update || true
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev rsync unzip zlib1g-dev file wget zstd cpio libelf-dev python3 || true
-
-      - name: Clone ZWRT source
-        run: |
-          git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" zwrt
-          echo "UPSTREAM_SHA=$(git -C zwrt rev-parse HEAD)" >> "$GITHUB_ENV"
-
-      - name: Fetch external plugin package
-        run: |
-          set -euo pipefail
-          cd zwrt
+          echo '=== STEP clone ==='
+          git clone --depth 1 --branch next https://github.com/fxfall/ZWRT.git zwrt || echo CLONE_FAILED
+          echo "UPSTREAM_SHA=$(git -C zwrt rev-parse HEAD || echo none)"
+          cd zwrt || echo NO_ZWRT
+          echo '=== STEP external ==='
           mkdir -p package/extra
-          curl -fsSL --retry 3 "$CFG_BASE/packages.extra.conf" -o /tmp/pe.conf || { echo '::error::packages.extra.conf 下载失败'; exit 1; }
-          cat /tmp/pe.conf
+          curl -fsSL --retry 3 "$CFG_BASE/packages.extra.conf" -o /tmp/pe.conf || echo EXTERNAL_CONF_FAILED
+          cat /tmp/pe.conf || true
           while IFS='|' read -r name url ref dest subdir excludes; do
             [ -z "${name:-}" ] && continue
             case "$name" in \#*) continue;; esac
-            echo "::group::external ${name} @ ${ref}"
+            echo "external ${name} ${ref}"
             rm -rf "/tmp/ext-${name}"
-            git clone --depth 1 --branch "${ref}" "$url" "/tmp/ext-${name}" || { echo "::error::external ${name} clone failed"; exit 1; }
-            mkdir -p "$dest"
+            git clone --depth 1 --branch "${ref}" "$url" "/tmp/ext-${name}" || { echo "EXTERNAL_CLONE_FAILED ${name}"; continue; }
+            mkdir -p "$dest" || true
             if [ "$subdir" = "." ]; then SRC="/tmp/ext-${name}"; else SRC="/tmp/ext-${name}/${subdir}"; fi
             found=0
             for d in "$SRC"/*/; do
@@ -65,31 +58,17 @@ jobs:
               rm -rf "$dest/${name}/.git"
               found=$((found+1))
             fi
-            [ "$found" -gt 0 ] || { echo "::error::external ${name} has no package dir"; exit 1; }
-            if [ -n "${excludes:-}" ]; then
-              IFS=',' read -ra EXCL <<< "$excludes"
-              for rel in "${EXCL[@]}"; do
-                [ -z "$rel" ] && continue
-                rm -f "$dest/${name}/${rel}"
-              done
-            fi
-            echo "copied ${found} package(s) for ${name}"
-            echo '::endgroup::'
+            echo "external ${name} copied ${found}"
           done < /tmp/pe.conf
           ls -d package/extra/* || true
-
-      - name: Feeds update and install
-        run: |
-          set -uo pipefail
-          cd zwrt
-          for i in 1 2 3 4; do ./scripts/feeds update -a && break; echo "feeds update retry $i"; sleep 30; done
-          for i in 1 2 3; do ./scripts/feeds install -a && break; echo "feeds install retry $i"; sleep 30; done
+          echo '=== STEP feeds ==='
+          for i in 1 2 3; do ./scripts/feeds update -a && break; echo "feeds update retry $i"; sleep 20; done
+          for i in 1 2 3; do ./scripts/feeds install -a && break; echo "feeds install retry $i"; sleep 20; done
           ls -d package/feeds/* 2>/dev/null || true
-
-      - name: Write config
-        run: |
-          set -uo pipefail
-          cd zwrt
+          for f in luci packages routing telephony; do
+            echo "feed $f makefiles $(find package/feeds/$f -maxdepth 3 -name Makefile 2>/dev/null | wc -l)"
+          done
+          echo '=== STEP writeconfig ==='
           {
             echo 'CONFIG_TARGET_zte=y'
             echo 'CONFIG_TARGET_zte_zx279133=y'
@@ -102,11 +81,12 @@ jobs:
           } > .config
           : > /tmp/plugins.txt
           for f in plugins.conf "plugins-${DEVICE}.conf"; do
-            curl -fsSL --retry 3 "$CFG_BASE/$f" >> /tmp/plugins.txt || echo "::warning::$f fetch failed"
+            curl -fsSL --retry 3 "$CFG_BASE/$f" >> /tmp/plugins.txt || echo "PLUGIN_CONF_FAILED $f"
           done
           printf '%s\n' block-mount >> /tmp/plugins.txt
+          cat /tmp/plugins.txt
           grep -vE '^[[:space:]]*(#|$)' /tmp/plugins.txt | tr -d '[:space:]' > /tmp/plugin-list.txt
-          echo "plugin count: $(wc -l < /tmp/plugin-list.txt)"
+          echo "plugin count $(wc -l < /tmp/plugin-list.txt)"
           while IFS= read -r pkg; do
             [ -z "$pkg" ] && continue
             case "$pkg" in
@@ -117,54 +97,38 @@ jobs:
             esac
           done < /tmp/plugin-list.txt
           cp .config /tmp/before.config
-          echo '--- my .config selections ---'
-          grep -c 'CONFIG_PACKAGE_' .config
-
-      - name: Run defconfig and dump state
-        run: |
-          cd zwrt
-          set +e
-          make defconfig > /tmp/defconfig.log 2>&1
-          echo "DEFCONFIG_EXIT=$?" > /tmp/report.txt
-          tail -n 30 /tmp/defconfig.log >> /tmp/report.txt
-          cp .config /tmp/after.config
-          ls -l tmp/.config-package.in >> /tmp/report.txt 2>&1
-          echo '--- per package ---' >> /tmp/report.txt
-          for p in luci-app-ttyd luci-app-openclash luci-app-zte-iptv luci-app-zte-audit luci-app-fwupdate zmesh-agent luci-app-zmesh xupnpd luci-app-xupnpd luci-app-udpxy luci-app-lumen luci-app-zte-fttr curl ca-bundle block-mount; do
-            echo "PKG $p" >> /tmp/report.txt
-            bs=$(grep -c "^CONFIG_PACKAGE_${p}=y$" /tmp/before.config || true)
-            echo "  before_selected ${bs:-0}" >> /tmp/report.txt
-            as=$(grep -c "^CONFIG_PACKAGE_${p}=y$" /tmp/after.config || true)
-            echo "  after_selected ${as:-0}" >> /tmp/report.txt
-            ts=$(grep -c "config PACKAGE_${p}$" tmp/.config-package.in 2>/dev/null || true)
-            echo "  tmpinfo_symbols ${ts:-0}" >> /tmp/report.txt
+          echo '=== STEP defconfig ==='
+          make defconfig
+          echo "DEFCONFIG_RC=$?"
+          cp .config /tmp/after.config || true
+          ls -l tmp/.config-package.in || true
+          echo '=== per package ==='
+          for p in luci-app-ttyd luci-app-openclash luci-app-zte-iptv luci-app-zte-audit luci-app-fwupdate zmesh-agent luci-app-zmesh xupnpd luci-app-xupnpd luci-app-udpxy luci-app-lumen luci-app-zte-fttr curl ca-bundle block-mount luci-compat ttyd; do
+            echo "PKG $p before=$(grep -c "^CONFIG_PACKAGE_${p}=y$" /tmp/before.config || true) after=$(grep -c "^CONFIG_PACKAGE_${p}=y$" /tmp/after.config || true) tmpinfo=$(grep -c "config PACKAGE_${p}$" tmp/.config-package.in || true)"
             f=$(find package -maxdepth 4 -type d -name "$p" 2>/dev/null | head -1)
-            echo "  path ${f:-NONE}" >> /tmp/report.txt
+            echo "   path ${f:-NONE}"
             if [ -n "$f" ] && [ -f "$f/Makefile" ]; then
-              dp=$(grep -E '^ *(PKG_)?DEPENDS' "$f/Makefile" | head -3 | tr '\n' ' ')
-              echo "  deps ${dp}" >> /tmp/report.txt
-              hd=$(grep -E '^ *HIDDEN|@!|@\(' "$f/Makefile" | head -3 | tr '\n' ' ')
-              echo "  hidden ${hd}" >> /tmp/report.txt
+              grep -E 'DEPENDS|HIDDEN|@!' "$f/Makefile" | head -3 | sed 's/^/   /'
             fi
-            aa=$(grep -c "CONFIG_PACKAGE_${p}" /tmp/after.config 2>/dev/null || true)
-            echo "  in_after_any ${aa:-0}" >> /tmp/report.txt
           done
-          echo '--- after .config package total ---' >> /tmp/report.txt
-          grep -c '^CONFIG_PACKAGE_' /tmp/after.config >> /tmp/report.txt
-          echo '--- feeds list count ---' >> /tmp/report.txt
-          ./scripts/feeds list -n 2>/dev/null | wc -l >> /tmp/report.txt
-          cat /tmp/report.txt
+          echo '=== after config package total ==='
+          grep -c '^CONFIG_PACKAGE_' /tmp/after.config || true
+          echo '=== feeds list count ==='
+          ./scripts/feeds list -n 2>/dev/null | wc -l || true
+          echo '=== done ==='
+          date -u
 
-      - name: Upload report to filebin
+      - name: Upload diag files
         if: always()
         run: |
-          set -u
           mkdir -p out
-          cp /tmp/report.txt out/report.txt 2>/dev/null || true
+          cp /tmp/diag.log out/diag.log 2>/dev/null || true
           cp /tmp/before.config out/before.config 2>/dev/null || true
           cp /tmp/after.config out/after.config 2>/dev/null || true
-          cp /tmp/defconfig.log out/defconfig.log 2>/dev/null || true
-          cd out
+          cp /tmp/pe.conf out/packages.extra.conf 2>/dev/null || true
+          cp /tmp/plugin-list.txt out/plugin-list.txt 2>/dev/null || true
+          cd out || exit 0
+          ls -l || true
           for f in *; do
             [ -f "$f" ] || continue
             for i in 1 2 3; do
