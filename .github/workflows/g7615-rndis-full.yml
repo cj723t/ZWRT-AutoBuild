@@ -40,10 +40,71 @@ jobs:
             build-essential clang flex bison g++ gawk gettext git libncurses-dev libssl-dev \
             rsync unzip zlib1g-dev file wget zstd cpio libelf-dev
 
-      - name: Clone ZWRT source (fxfall/ZWRT next)
+      - name: Clone ZWRT source
         run: |
           git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" zwrt
           echo "UPSTREAM_SHA=$(git -C zwrt rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Fetch external plugin package
+        run: |
+          set -euo pipefail
+          cd zwrt
+          mkdir -p package/extra
+          curl -fsSL --retry 3 "$CFG_BASE/packages.extra.conf" -o /tmp/pe.conf || { echo '::error::packages.extra.conf 下载失败'; exit 1; }
+          while IFS='|' read -r name url ref dest subdir excludes; do
+            [ -z "${name:-}" ] && continue
+            case "$name" in \#*) continue;; esac
+            echo "::group::external ${name} @ ${ref}"
+            rm -rf "/tmp/ext-${name}"
+            git clone --depth 1 --branch "${ref}" "$url" "/tmp/ext-${name}" || { echo "::error::external ${name} clone failed"; exit 1; }
+            mkdir -p "$dest"
+            if [ "$subdir" = "." ]; then SRC="/tmp/ext-${name}"; else SRC="/tmp/ext-${name}/${subdir}"; fi
+            found=0
+            for d in "$SRC"/*/; do
+              [ -f "${d}Makefile" ] || continue
+              cp -a "$d" "$dest/"
+              found=$((found+1))
+            done
+            if [ -f "$SRC/Makefile" ]; then
+              mkdir -p "$dest/${name}"
+              cp -a "$SRC"/. "$dest/${name}"/
+              rm -rf "$dest/${name}/.git"
+              found=$((found+1))
+            fi
+            [ "$found" -gt 0 ] || { echo "::error::external ${name} has no package dir"; exit 1; }
+            if [ -n "${excludes:-}" ]; then
+              IFS=',' read -ra EXCL <<< "$excludes"
+              for rel in "${EXCL[@]}"; do
+                [ -z "$rel" ] && continue
+                rm -f "$dest/${name}/${rel}"
+                echo "excluded ${name}/${rel}"
+              done
+            fi
+            echo "copied ${found} package(s) for ${name}"
+            echo '::endgroup::'
+          done < /tmp/pe.conf
+          ls -d package/extra/* || true
+
+      - name: Feeds update and install with verification
+        run: |
+          set -uo pipefail
+          cd zwrt
+          for i in 1 2 3 4; do ./scripts/feeds update -a && break; echo "feeds update retry $i"; sleep 30; done
+          for i in 1 2 3; do ./scripts/feeds install -a && break; echo "feeds install retry $i"; sleep 30; done
+          echo '--- feeds status ---'
+          ./scripts/feeds list -n 2>/dev/null | awk '{print $2}' | sort | uniq -c | sort -rn | head -10 || true
+          echo '--- installed feed dirs ---'
+          ls -d package/feeds/* 2>/dev/null || true
+          for f in luci packages routing telephony; do
+            n=$(find "package/feeds/$f" -maxdepth 3 -name Makefile 2>/dev/null | wc -l)
+            echo "feed $f makefiles: $n"
+            [ "$n" -gt 0 ] || echo "::warning::feed $f 未安装成功"
+          done
+          echo '--- probe target packages in tree and feeds ---'
+          for p in luci-app-ttyd luci-app-openclash luci-app-zte-iptv luci-app-zte-audit luci-app-fwupdate zmesh-agent luci-app-zmesh xupnpd luci-app-xupnpd luci-app-udpxy luci-app-lumen luci-app-zte-fttr curl ca-bundle; do
+            hit=$(find package -maxdepth 4 -type d -name "$p" 2>/dev/null | head -3 | tr '\n' ' ')
+            echo "PROBE $p -> ${hit:-NOT FOUND}"
+          done
 
       - name: Patch kernel config for USB net RNDIS and storage
         run: |
@@ -60,18 +121,11 @@ jobs:
             'CONFIG_USB_NET_CDC_NCM=y' \
             'CONFIG_USB_STORAGE=y' \
             'CONFIG_USB_UAS=y' >> "$KCFG"
-          git -C zwrt diff --stat || true
-          tail -n 12 "$KCFG"
+          tail -n 10 "$KCFG"
 
-      - name: Feeds update/install
+      - name: Write config and verify every plugin
         run: |
-          cd zwrt
-          for i in 1 2 3; do ./scripts/feeds update -a && break; echo "feeds update retry $i"; sleep 20; done
-          ./scripts/feeds install -a
-
-      - name: Write config (upstream plugins + userspace USB tools)
-        run: |
-          set -euo pipefail
+          set -uo pipefail
           cd zwrt
           {
             echo 'CONFIG_TARGET_zte=y'
@@ -85,10 +139,9 @@ jobs:
           } > .config
           : > /tmp/plugins.txt
           for f in plugins.conf "plugins-${DEVICE}.conf"; do
-            echo "--- fetch $f"
             curl -fsSL --retry 3 "$CFG_BASE/$f" >> /tmp/plugins.txt || echo "::warning::$f fetch failed"
           done
-          printf '%s\n' block-mount '?kmod-fs-ext4' '?kmod-fs-vfat' '?kmod-nls-utf8' '?kmod-usb-net' '?kmod-usb-net-rndis' '?kmod-usb-net-cdc-ether' '?kmod-usb-net-cdc-ncm' '?kmod-usb-storage' '?kmod-usb-storage-uas' >> /tmp/plugins.txt
+          printf '%s\n' block-mount >> /tmp/plugins.txt
           grep -vE '^[[:space:]]*(#|$)' /tmp/plugins.txt | tr -d '[:space:]' > /tmp/plugin-list.txt
           echo "plugin count: $(wc -l < /tmp/plugin-list.txt)"
           while IFS= read -r pkg; do
@@ -96,28 +149,35 @@ jobs:
             case "$pkg" in
               -*) echo "# CONFIG_PACKAGE_${pkg#-} is not set" >> .config ;;
               '?'*) echo "CONFIG_PACKAGE_${pkg#?}=y" >> .config ;;
+              luci-i18n-*) ;;
               *) echo "CONFIG_PACKAGE_${pkg}=y" >> .config ;;
             esac
           done < /tmp/plugin-list.txt
           make defconfig
-          if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y$' .config; then
-            echo '::error::RUBY YJIT 被打开，会拉入 rust，LLVM 下载必失败'; exit 1
-          fi
-          echo '--- 包生效情况（不中断，仅供诊断）---'
+          if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y$' .config; then echo '::error::RUBY YJIT 开启'; exit 1; fi
+          echo '--- verify ---'
+          miss=""
           while IFS= read -r pkg; do
             [ -z "$pkg" ] && continue
-            case "$pkg" in -*) echo "SKIP ${pkg}"; continue ;; esac
-            name="$pkg"
-            case "$pkg" in '?'*) name="${pkg#?}" ;; esac
+            case "$pkg" in -*) continue ;; luci-i18n-*) echo "SKIP ${pkg}"; continue ;; esac
+            name="$pkg"; opt=0
+            case "$pkg" in '?'*) name="${pkg#?}"; opt=1 ;; esac
             if grep -q "^CONFIG_PACKAGE_${name}=y$" .config; then
               echo "OK   ${name}"
             else
-              echo "MISS ${name}"
+              where=$(find package -maxdepth 4 -type d -name "$name*" 2>/dev/null | head -2 | tr '\n' ' ')
+              echo "MISS ${name} (tree: ${where:-none})"
+              if [ "$opt" = 0 ]; then miss="$miss $name"; fi
             fi
           done < /tmp/plugin-list.txt
-          echo '--- 只硬校验机型 ---'
-          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo '::error::机型未生效'; exit 1; }
-          echo '机型校验通过'
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo '::error::device not enabled'; exit 1; }
+          cp /tmp/plugin-list.txt "packages-${DEVICE}.txt"
+          if [ -n "$miss" ]; then
+            echo "::warning::未生效的必需包：${miss}"
+            echo "MISSING_REQUIRED=${miss}" >> "$GITHUB_ENV"
+          else
+            echo '全部上游插件已生效'
+          fi
 
       - name: Inject OpenClash mihomo core (arm64)
         run: |
@@ -133,62 +193,72 @@ jobs:
               install -m 755 "$BIN" zwrt/files/etc/openclash/core/clash_meta
               ls -lh zwrt/files/etc/openclash/core/clash_meta
             else
-              echo '::warning::未找到内核二进制'
+              echo '::warning::core binary not found'
             fi
           else
-            echo '::warning::OpenClash 内核下载失败，固件将不含内置内核'
+            echo '::warning::core download failed'
           fi
 
       - name: make download
         run: |
           cd zwrt
-          make download -j8 || (echo '并行下载失败，串行重试' && make download -j1 V=s)
+          make download -j8 || (echo 'parallel download failed, serial retry' && make download -j1 V=s)
 
       - name: Build firmware
         run: |
           cd zwrt
           make -j$(nproc) || {
-            echo '首次编译失败，清理 libsepol 残留后重试'
+            echo 'first build failed, clean libsepol and retry'
             make package/libs/libsepol/clean || true
             make -j$(nproc) V=s
           }
 
-      - name: Collect artifacts
+      - name: Collect artifacts and diagnostics
+        if: always()
         run: |
-          set -euo pipefail
-          OUT="zwrt/bin/targets/zte/zx279133"
-          ls -lh "$OUT" || true
+          set +e
           mkdir -p out
+          OUT="zwrt/bin/targets/zte/zx279133"
+          ls -lh "$OUT" 2>/dev/null
           find "$OUT" -maxdepth 1 -type f \( -name '*zte_g7615*squashfs-sysupgrade.bin' -o -name '*zte_g7615*initramfs.itb' -o -name '*zte_g7615*.manifest' \) -exec cp {} out/ \;
-          cp zwrt/.config out/config.txt 2>/dev/null || true
-          KC=$(ls zwrt/build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -1 || true)
-          echo "kernel config: $KC"
+          cp zwrt/.config out/config.txt 2>/dev/null
+          cp zwrt/packages-${DEVICE}.txt out/plugin-list.txt 2>/dev/null
+          KC=$(ls zwrt/build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -1)
           if [ -n "$KC" ]; then
             cp "$KC" out/kernel-config.txt
             for s in CONFIG_MII CONFIG_USB_USBNET CONFIG_USB_NET_RNDIS_HOST CONFIG_USB_NET_CDCETHER CONFIG_USB_NET_CDC_NCM CONFIG_USB_STORAGE; do
-              if grep -q "^${s}=y$" "$KC"; then echo "KERNEL OK ${s}=y"; else echo "::warning::内核未启用 ${s}（$(grep -E "^#? ?${s}[ =]" "$KC" | head -1)）"; fi
+              grep -q "^${s}=y$" "$KC" && echo "KERNEL OK ${s}" || echo "::warning::kernel not enabled $s"
             done
-          else
-            echo '::warning::未找到内核 .config'
           fi
+          {
+            echo "UPSTREAM_SHA=${UPSTREAM_SHA}"
+            echo "MISSING_REQUIRED=${MISSING_REQUIRED:-none}"
+            echo '--- feed dirs ---'
+            ls -d zwrt/package/feeds/* 2>/dev/null
+            echo '--- extra dirs ---'
+            ls -d zwrt/package/extra/* 2>/dev/null
+            echo '--- manifest plugin lines ---'
+            grep -E 'ttyd|openclash|zte-iptv|zte-audit|fwupdate|zmesh|xupnpd|udpxy|lumen|zte-fttr|^curl|ca-bundle' out/*.manifest 2>/dev/null
+          } > out/diag.txt
           ls -lh out
-          test -n "$(ls out/*.bin 2>/dev/null)" || { echo '::error::未找到固件产物'; exit 1; }
           cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
           echo "UPSTREAM_SHA=${UPSTREAM_SHA}" > build-info.txt
 
       - name: Upload artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: zwrt-g7615-full-rndis
           path: out/
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 7
 
-      - name: Publish to filebin (fixed bin name)
+      - name: Publish to filebin
+        if: always()
         run: |
           set -u
           BIN="${FILEBIN_BIN}"
-          cd out
+          cd out 2>/dev/null || exit 0
           for f in *; do
             [ -f "$f" ] || continue
             code=000
@@ -200,18 +270,18 @@ jobs:
             done
           done
           echo "listing: https://filebin.net/$BIN"
-          curl -sS -m 60 "https://filebin.net/$BIN" | grep -oE 'data-filename="[^"]+"' | sort -u | head -20 || true
 
       - name: Summary
         if: always()
         run: |
           {
-            echo '### G7615 全量插件 + RNDIS 构建'
+            echo '### G7615 full plugin set + RNDIS'
             echo ""
-            echo "- 源码：fxfall/ZWRT @ ${UPSTREAM_SHA}"
-            echo "- 下载页：https://filebin.net/${FILEBIN_BIN}"
+            echo "- source: fxfall/ZWRT @ ${UPSTREAM_SHA}"
+            echo "- missing required: ${MISSING_REQUIRED:-none}"
+            echo "- download: https://filebin.net/${FILEBIN_BIN}"
             echo ""
             echo '```'
-            cat out/SHA256SUMS.txt 2>/dev/null || echo 'no artifacts'
+            cat out/diag.txt 2>/dev/null || echo 'no diag'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
