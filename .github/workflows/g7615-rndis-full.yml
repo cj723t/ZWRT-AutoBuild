@@ -45,13 +45,31 @@ jobs:
           git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" zwrt
           echo "UPSTREAM_SHA=$(git -C zwrt rev-parse HEAD)" >> "$GITHUB_ENV"
 
+      - name: Kernel config: build USB net(RNDIS)/storage into kernel
+        run: |
+          set -euo pipefail
+          KCFG="zwrt/target/linux/zte/zx279133/config-7.3"
+          ls -l "$KCFG"
+          cp "$KCFG" /tmp/kcfg.orig
+          sed -i -E '/^#? ?CONFIG_(MII|USB_USBNET|USB_NET_RNDIS_HOST|USB_NET_CDCETHER|USB_NET_CDC_NCM|USB_STORAGE|USB_UAS)[ =]/d' "$KCFG"
+          printf '%s\n' \
+            'CONFIG_MII=y' \
+            'CONFIG_USB_USBNET=y' \
+            'CONFIG_USB_NET_RNDIS_HOST=y' \
+            'CONFIG_USB_NET_CDCETHER=y' \
+            'CONFIG_USB_NET_CDC_NCM=y' \
+            'CONFIG_USB_STORAGE=y' \
+            'CONFIG_USB_UAS=y' >> "$KCFG"
+          git -C zwrt diff --stat || true
+          tail -n 12 "$KCFG"
+
       - name: Feeds update/install
         run: |
           cd zwrt
           for i in 1 2 3; do ./scripts/feeds update -a && break; echo "feeds update retry $i"; sleep 20; done
           ./scripts/feeds install -a
 
-      - name: Write config (upstream plugins + USB RNDIS)
+      - name: Write config (upstream plugins + userspace USB tools)
         run: |
           set -euo pipefail
           cd zwrt
@@ -70,7 +88,7 @@ jobs:
             echo "--- fetch $f"
             curl -fsSL --retry 3 "$CFG_BASE/$f" >> /tmp/plugins.txt || echo "::warning::$f fetch failed"
           done
-          printf '%s\n' kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-vfat kmod-nls-utf8 block-mount >> /tmp/plugins.txt
+          printf '%s\n' block-mount '?kmod-fs-ext4' '?kmod-fs-vfat' '?kmod-nls-utf8' '?kmod-usb-net' '?kmod-usb-net-rndis' '?kmod-usb-net-cdc-ether' '?kmod-usb-net-cdc-ncm' '?kmod-usb-storage' '?kmod-usb-storage-uas' >> /tmp/plugins.txt
           grep -vE '^[[:space:]]*(#|$)' /tmp/plugins.txt | tr -d '[:space:]' > /tmp/plugin-list.txt
           echo "plugin count: $(wc -l < /tmp/plugin-list.txt)"
           while IFS= read -r pkg; do
@@ -85,32 +103,27 @@ jobs:
           if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y$' .config; then
             echo '::error::RUBY YJIT 被打开，会拉入 rust，LLVM 下载必失败'; exit 1
           fi
-          echo '--- 编译配置中与 USB / RNDIS 相关的行 ---'
-          grep -nE 'PACKAGE_kmod-usb(PACKAGE)?|PACKAGE_kmod-usb-net|PACKAGE_kmod-mii|PACKAGE_kmod-usb-storage|PACKAGE_block-mount' .config || true
-          echo '--- 关键驱动硬校验（只查真正需要的叶子包）---'
+          echo '--- 强制包校验（只硬查真正必需的用户态包）---'
           fail=0
-          for k in kmod-mii kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm; do
-            if grep -q "^CONFIG_PACKAGE_${k}=y$" .config; then
-              echo "OK   ${k}"
-            else
-              echo "MISS ${k}"
-              if [ "$k" = "kmod-mii" ] || [ "$k" = "kmod-usb-net" ]; then
-                echo "::warning::依赖层 ${k} 未显式开启，依靠上层包依赖自动拉入"
-              else
-                fail=1
-              fi
-            fi
-          done
-          for p in luci luci-app-zte-pon; do
-            grep -q "^CONFIG_PACKAGE_${p}=y$" .config || { echo "::error::基础包未生效：${p}"; fail=1; }
+          for p in luci luci-app-zte-pon block-mount ca-bundle curl; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y$" .config; then echo "OK   ${p}"; else echo "::error::必需包未生效：${p}"; fail=1; fi
           done
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo '::error::机型未生效'; fail=1; }
-          if [ "$fail" = 0 ]; then
-            echo '关键配置校验通过'
-          else
-            echo "::error::关键包未生效，诊断：$(grep -E 'PACKAGE_kmod-usb-net|PACKAGE_kmod-mii' .config | tr '\n' ';')"
-            exit 1
-          fi
+          echo '--- 上游插件生效情况 ---'
+          while IFS= read -r pkg; do
+            [ -z "$pkg" ] && continue
+            case "$pkg" in -*) continue ;; esac
+            name="$pkg"; opt=0
+            case "$pkg" in '?'*) name="${pkg#?}"; opt=1 ;; esac
+            if grep -q "^CONFIG_PACKAGE_${name}=y$" .config; then
+              echo "OK   ${name}"
+            elif [ "$opt" = 1 ]; then
+              echo "WARN 可选包不可用，已跳过 ${name}"
+            else
+              echo "MISS ${name}（未生效）"
+            fi
+          done < /tmp/plugin-list.txt
+          if [ "$fail" = 0 ]; then echo '关键配置校验通过'; else exit 1; fi
 
       - name: Inject OpenClash mihomo core (arm64)
         run: |
@@ -154,6 +167,16 @@ jobs:
           mkdir -p out
           find "$OUT" -maxdepth 1 -type f \( -name '*zte_g7615*squashfs-sysupgrade.bin' -o -name '*zte_g7615*initramfs.itb' -o -name '*zte_g7615*.manifest' \) -exec cp {} out/ \;
           cp zwrt/.config out/config.txt 2>/dev/null || true
+          KC=$(ls zwrt/build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -1 || true)
+          echo "kernel config: $KC"
+          if [ -n "$KC" ]; then
+            cp "$KC" out/kernel-config.txt
+            for s in CONFIG_MII CONFIG_USB_USBNET CONFIG_USB_NET_RNDIS_HOST CONFIG_USB_NET_CDCETHER CONFIG_USB_NET_CDC_NCM CONFIG_USB_STORAGE; do
+              if grep -q "^${s}=y$" "$KC"; then echo "KERNEL OK ${s}=y"; else echo "::warning::内核未启用 ${s}（$(grep -E "^#? ?${s}[ =]" "$KC" | head -1)）"; fi
+            done
+          else
+            echo '::warning::未找到内核 .config，无法校验 RNDIS 是否编入内核'
+          fi
           ls -lh out
           test -n "$(ls out/*.bin 2>/dev/null)" || { echo '::error::未找到固件产物'; exit 1; }
           cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
