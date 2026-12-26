@@ -35,11 +35,10 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses-dev libssl-dev rsync unzip zlib1g-dev file wget \
-            zstd cpio libelf-dev python3-distutils || \
+            zstd cpio libelf-dev || \
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
-            gettext git libncurses-dev libssl-dev rsync unzip zlib1g-dev file wget \
-            zstd cpio libelf-dev
+            build-essential clang flex bison g++ gawk gettext git libncurses-dev libssl-dev \
+            rsync unzip zlib1g-dev file wget zstd cpio libelf-dev
 
       - name: Clone ZWRT source (fxfall/ZWRT next)
         run: |
@@ -52,7 +51,7 @@ jobs:
           for i in 1 2 3; do ./scripts/feeds update -a && break; echo "feeds update retry $i"; sleep 20; done
           ./scripts/feeds install -a
 
-      - name: Write .config (upstream plugin set + USB RNDIS)
+      - name: Write config (upstream plugins + USB RNDIS)
         run: |
           set -euo pipefail
           cd zwrt
@@ -66,53 +65,35 @@ jobs:
             echo 'CONFIG_LUCI_LANG_zh_Hans=y'
             echo '# CONFIG_RUBY_ENABLE_YJIT is not set'
           } > .config
-
           : > /tmp/plugins.txt
           for f in plugins.conf "plugins-${DEVICE}.conf"; do
             echo "--- fetch $f"
             curl -fsSL --retry 3 "$CFG_BASE/$f" >> /tmp/plugins.txt || echo "::warning::$f fetch failed"
           done
-
-          cat >> /tmp/plugins.txt <<'PKGEOF'
-kmod-usb-net
-kmod-usb-net-rndis
-kmod-usb-net-cdc-ether
-kmod-usb-net-cdc-ncm
-kmod-usb-storage
-kmod-usb-storage-uas
-kmod-fs-ext4
-kmod-fs-vfat
-kmod-nls-utf8
-block-mount
-PKGEOF
-
+          printf '%s\n' kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-vfat kmod-nls-utf8 block-mount >> /tmp/plugins.txt
           grep -vE '^[[:space:]]*(#|$)' /tmp/plugins.txt | tr -d '[:space:]' > /tmp/plugin-list.txt
           echo "plugin count: $(wc -l < /tmp/plugin-list.txt)"
-
           while IFS= read -r pkg; do
             [ -z "$pkg" ] && continue
             case "$pkg" in
               -*) echo "# CONFIG_PACKAGE_${pkg#-} is not set" >> .config ;;
-              \?*) echo "CONFIG_PACKAGE_${pkg#\?}=y" >> .config ;;
+              '?'*) echo "CONFIG_PACKAGE_${pkg#?}=y" >> .config ;;
               luci-i18n-*) ;;
               *) echo "CONFIG_PACKAGE_${pkg}=y" >> .config ;;
             esac
           done < /tmp/plugin-list.txt
-
           make defconfig
-
           if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y$' .config; then
-            echo '::error::RUBY YJIT 被打开，会拉入 rust/host，LLVM 下载必失败'; exit 1
+            echo '::error::RUBY YJIT 被打开，会拉入 rust，LLVM 下载必失败'; exit 1
           fi
-
           fail=0
           while IFS= read -r pkg; do
             [ -z "$pkg" ] && continue
             case "$pkg" in -*) echo "SKIP ${pkg}"; continue ;; esac
-            real="${pkg#\?}"
+            real="${pkg#?}"
             if grep -q "^CONFIG_PACKAGE_${real}=y$" .config; then
               echo "OK   ${real}"
-            elif [ "${pkg:0:1}" = "?" ]; then
+            elif [ "${pkg#?}" != "$pkg" ]; then
               echo "WARN 可选包跳过 ${real}"
             else
               echo "::error::包未生效：${real}"
@@ -120,7 +101,6 @@ PKGEOF
             fi
           done < /tmp/plugin-list.txt
           [ "$fail" = 0 ] || exit 1
-
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo '::error::机型未生效'; exit 1; }
           for k in kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm; do
             grep -q "^CONFIG_PACKAGE_${k}=y$" .config || { echo "::error::USB 网卡驱动未生效：${k}"; exit 1; }
@@ -170,7 +150,7 @@ PKGEOF
           find "$OUT" -maxdepth 1 -type f \( -name '*zte_g7615*squashfs-sysupgrade.bin' -o -name '*zte_g7615*initramfs.itb' -o -name '*zte_g7615*.manifest' \) -exec cp {} out/ \;
           ls -lh out
           cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
-          echo "UPSTREAM_SHA=${UPSTREAM_SHA}" > ../out/build-info.txt
+          echo "UPSTREAM_SHA=${UPSTREAM_SHA}" > build-info.txt
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -180,7 +160,7 @@ PKGEOF
           if-no-files-found: error
           retention-days: 7
 
-      - name: Publish to filebin (fixed bin name, public URL)
+      - name: Publish to filebin (fixed bin name)
         run: |
           set -u
           BIN="${FILEBIN_BIN}"
@@ -206,7 +186,6 @@ PKGEOF
             echo ""
             echo "- 源码：fxfall/ZWRT @ ${UPSTREAM_SHA}"
             echo "- 下载页：https://filebin.net/${FILEBIN_BIN}"
-            echo "- 插件清单：见 artifact 与 filebin 里的 SHA256SUMS.txt"
             echo ""
             echo '```'
             cat out/SHA256SUMS.txt 2>/dev/null || echo 'no artifacts'
