@@ -45,7 +45,7 @@ jobs:
           git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" zwrt
           echo "UPSTREAM_SHA=$(git -C zwrt rev-parse HEAD)" >> "$GITHUB_ENV"
 
-      - name: Kernel config: build USB net(RNDIS)/storage into kernel
+      - name: Patch kernel config for USB net RNDIS and storage
         run: |
           set -euo pipefail
           KCFG="zwrt/target/linux/zte/zx279133/config-7.3"
