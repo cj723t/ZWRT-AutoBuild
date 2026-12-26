@@ -1,0 +1,185 @@
+name: Diag plugin config
+
+on:
+  push:
+    paths:
+      - '.github/workflows/diag-plugins.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEVICE: zte_g7615
+  UPSTREAM_REPO: https://github.com/fxfall/ZWRT.git
+  UPSTREAM_REF: next
+  CFG_BASE: https://raw.githubusercontent.com/XL89757/ZWRT-AutoBuild/main
+  FILEBIN_BIN: g7615-diag
+  TZ: Asia/Shanghai
+
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get clean || true
+          df -h /
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev rsync unzip zlib1g-dev file wget zstd cpio libelf-dev python3 || true
+
+      - name: Clone ZWRT source
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" zwrt
+          echo "UPSTREAM_SHA=$(git -C zwrt rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Fetch external plugin package
+        run: |
+          set -euo pipefail
+          cd zwrt
+          mkdir -p package/extra
+          curl -fsSL --retry 3 "$CFG_BASE/packages.extra.conf" -o /tmp/pe.conf || { echo '::error::packages.extra.conf 下载失败'; exit 1; }
+          cat /tmp/pe.conf
+          while IFS='|' read -r name url ref dest subdir excludes; do
+            [ -z "${name:-}" ] && continue
+            case "$name" in \#*) continue;; esac
+            echo "::group::external ${name} @ ${ref}"
+            rm -rf "/tmp/ext-${name}"
+            git clone --depth 1 --branch "${ref}" "$url" "/tmp/ext-${name}" || { echo "::error::external ${name} clone failed"; exit 1; }
+            mkdir -p "$dest"
+            if [ "$subdir" = "." ]; then SRC="/tmp/ext-${name}"; else SRC="/tmp/ext-${name}/${subdir}"; fi
+            found=0
+            for d in "$SRC"/*/; do
+              [ -f "${d}Makefile" ] || continue
+              cp -a "$d" "$dest/"
+              found=$((found+1))
+            done
+            if [ -f "$SRC/Makefile" ]; then
+              mkdir -p "$dest/${name}"
+              cp -a "$SRC"/. "$dest/${name}"/
+              rm -rf "$dest/${name}/.git"
+              found=$((found+1))
+            fi
+            [ "$found" -gt 0 ] || { echo "::error::external ${name} has no package dir"; exit 1; }
+            if [ -n "${excludes:-}" ]; then
+              IFS=',' read -ra EXCL <<< "$excludes"
+              for rel in "${EXCL[@]}"; do
+                [ -z "$rel" ] && continue
+                rm -f "$dest/${name}/${rel}"
+              done
+            fi
+            echo "copied ${found} package(s) for ${name}"
+            echo '::endgroup::'
+          done < /tmp/pe.conf
+          ls -d package/extra/* || true
+
+      - name: Feeds update and install
+        run: |
+          set -uo pipefail
+          cd zwrt
+          for i in 1 2 3 4; do ./scripts/feeds update -a && break; echo "feeds update retry $i"; sleep 30; done
+          for i in 1 2 3; do ./scripts/feeds install -a && break; echo "feeds install retry $i"; sleep 30; done
+          ls -d package/feeds/* 2>/dev/null || true
+
+      - name: Write config
+        run: |
+          set -uo pipefail
+          cd zwrt
+          {
+            echo 'CONFIG_TARGET_zte=y'
+            echo 'CONFIG_TARGET_zte_zx279133=y'
+            echo "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
+            echo 'CONFIG_TARGET_ROOTFS_SQUASHFS=y'
+            echo 'CONFIG_TARGET_ROOTFS_INITRAMFS=y'
+            echo 'CONFIG_TARGET_IMAGES_GZIP=y'
+            echo 'CONFIG_LUCI_LANG_zh_Hans=y'
+            echo '# CONFIG_RUBY_ENABLE_YJIT is not set'
+          } > .config
+          : > /tmp/plugins.txt
+          for f in plugins.conf "plugins-${DEVICE}.conf"; do
+            curl -fsSL --retry 3 "$CFG_BASE/$f" >> /tmp/plugins.txt || echo "::warning::$f fetch failed"
+          done
+          printf '%s\n' block-mount >> /tmp/plugins.txt
+          grep -vE '^[[:space:]]*(#|$)' /tmp/plugins.txt | tr -d '[:space:]' > /tmp/plugin-list.txt
+          echo "plugin count: $(wc -l < /tmp/plugin-list.txt)"
+          while IFS= read -r pkg; do
+            [ -z "$pkg" ] && continue
+            case "$pkg" in
+              -*) echo "# CONFIG_PACKAGE_${pkg#-} is not set" >> .config ;;
+              '?'*) echo "CONFIG_PACKAGE_${pkg#?}=y" >> .config ;;
+              luci-i18n-*) ;;
+              *) echo "CONFIG_PACKAGE_${pkg}=y" >> .config ;;
+            esac
+          done < /tmp/plugin-list.txt
+          cp .config /tmp/before.config
+          echo '--- my .config selections ---'
+          grep -c 'CONFIG_PACKAGE_' .config
+
+      - name: Run defconfig and dump state
+        run: |
+          cd zwrt
+          set +e
+          make defconfig > /tmp/defconfig.log 2>&1
+          echo "DEFCONFIG_EXIT=$?" > /tmp/report.txt
+          tail -n 30 /tmp/defconfig.log >> /tmp/report.txt
+          cp .config /tmp/after.config
+          ls -l tmp/.config-package.in >> /tmp/report.txt 2>&1
+          echo '--- per package ---' >> /tmp/report.txt
+          for p in luci-app-ttyd luci-app-openclash luci-app-zte-iptv luci-app-zte-audit luci-app-fwupdate zmesh-agent luci-app-zmesh xupnpd luci-app-xupnpd luci-app-udpxy luci-app-lumen luci-app-zte-fttr curl ca-bundle block-mount; do
+            echo "PKG $p" >> /tmp/report.txt
+            bs=$(grep -c "^CONFIG_PACKAGE_${p}=y$" /tmp/before.config || true)
+            echo "  before_selected ${bs:-0}" >> /tmp/report.txt
+            as=$(grep -c "^CONFIG_PACKAGE_${p}=y$" /tmp/after.config || true)
+            echo "  after_selected ${as:-0}" >> /tmp/report.txt
+            ts=$(grep -c "config PACKAGE_${p}$" tmp/.config-package.in 2>/dev/null || true)
+            echo "  tmpinfo_symbols ${ts:-0}" >> /tmp/report.txt
+            f=$(find package -maxdepth 4 -type d -name "$p" 2>/dev/null | head -1)
+            echo "  path ${f:-NONE}" >> /tmp/report.txt
+            if [ -n "$f" ] && [ -f "$f/Makefile" ]; then
+              dp=$(grep -E '^ *(PKG_)?DEPENDS' "$f/Makefile" | head -3 | tr '\n' ' ')
+              echo "  deps ${dp}" >> /tmp/report.txt
+              hd=$(grep -E '^ *HIDDEN|@!|@\(' "$f/Makefile" | head -3 | tr '\n' ' ')
+              echo "  hidden ${hd}" >> /tmp/report.txt
+            fi
+            aa=$(grep -c "CONFIG_PACKAGE_${p}" /tmp/after.config 2>/dev/null || true)
+            echo "  in_after_any ${aa:-0}" >> /tmp/report.txt
+          done
+          echo '--- after .config package total ---' >> /tmp/report.txt
+          grep -c '^CONFIG_PACKAGE_' /tmp/after.config >> /tmp/report.txt
+          echo '--- feeds list count ---' >> /tmp/report.txt
+          ./scripts/feeds list -n 2>/dev/null | wc -l >> /tmp/report.txt
+          cat /tmp/report.txt
+
+      - name: Upload report to filebin
+        if: always()
+        run: |
+          set -u
+          mkdir -p out
+          cp /tmp/report.txt out/report.txt 2>/dev/null || true
+          cp /tmp/before.config out/before.config 2>/dev/null || true
+          cp /tmp/after.config out/after.config 2>/dev/null || true
+          cp /tmp/defconfig.log out/defconfig.log 2>/dev/null || true
+          cd out
+          for f in *; do
+            [ -f "$f" ] || continue
+            for i in 1 2 3; do
+              code=$(curl -sS -m 600 -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$f" -H "filename: $f" "https://filebin.net/$FILEBIN_BIN/$f" 2>/dev/null || echo 000)
+              echo "filebin $f try$i -> $code"
+              [ "$code" = "201" ] && break
+              sleep 10
+            done
+          done
+
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-diag
+          path: out/
+          if-no-files-found: warn
+          retention-days: 7
