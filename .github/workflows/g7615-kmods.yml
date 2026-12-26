@@ -69,10 +69,16 @@ jobs:
       - name: Build kernel and kmod packages
         run: |
           cd zwrt
-          make -j$(nproc) package/kernel/linux/compile || {
+          set -o pipefail
+          LOG=/tmp/build.log
+          : > "$LOG"
+          ( make -j$(nproc) download || true ) 2>&1 | tee -a "$LOG"
+          make -j$(nproc) package/kernel/linux/compile 2>&1 | tee -a "$LOG" || {
             echo 'first pass failed, retry with V=s'
-            make -j2 package/kernel/linux/compile V=s
+            make -j2 package/kernel/linux/compile V=s 2>&1 | tee -a "$LOG" || true
           }
+          echo '--- log tail ---'
+          tail -n 60 "$LOG"
 
       - name: Collect ipk files
         if: always()
@@ -88,6 +94,8 @@ jobs:
           ls -lh out
           cp zwrt/.config out/config.txt 2>/dev/null
           cp /tmp/kmods.txt out/kmod-list.txt 2>/dev/null
+          tail -n 400 /tmp/build.log > out/build-log-tail.txt 2>/dev/null
+          grep -nE 'Error [0-9]|error:|No rule to make|Download failed|failed|make: \*\*\*' /tmp/build.log 2>/dev/null | head -n 80 > out/build-errors.txt
           KC=$(ls zwrt/build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -1)
           if [ -n "$KC" ]; then
             cp "$KC" out/kernel-config.txt
