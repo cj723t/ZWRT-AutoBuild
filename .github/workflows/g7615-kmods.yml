@@ -1,3 +1,4 @@
+# kmod-only build (r2)
 name: Build G7615 USB kmod ipk
 
 on:
@@ -55,8 +56,6 @@ jobs:
           make defconfig
           echo '--- selected kmods in .config ---'
           grep -E '^CONFIG_PACKAGE_kmod-(mii|lib-crc32c|usb|scsi)' .config || true
-          echo '--- effective kernel USB symbols ---'
-          grep -E '^CONFIG_(MII|USB_USBNET|USB_NET_RNDIS_HOST|USB_NET_CDCETHER|USB_NET_CDC_NCM|USB_STORAGE|USB_UAS)=' .config || echo 'none yet (kernel config merges at build time)'
           : > /tmp/kmods.txt
           for k in kmod-mii kmod-usb-core kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm kmod-usb-storage kmod-usb-storage-uas; do
             if grep -q "^CONFIG_PACKAGE_${k}=y$" .config; then
