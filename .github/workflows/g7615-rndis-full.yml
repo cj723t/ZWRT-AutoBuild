@@ -142,8 +142,10 @@ jobs:
             curl -fsSL --retry 3 "$CFG_BASE/$f" >> /tmp/plugins.txt || echo "::warning::$f fetch failed"
           done
           printf '%s\n' block-mount >> /tmp/plugins.txt
-          grep -vE '^[[:space:]]*(#|$)' /tmp/plugins.txt | tr -d '[:space:]' > /tmp/plugin-list.txt
+          grep -vE '^[[:space:]]*(#|$)' /tmp/plugins.txt | sed -e 's/[[:space:]]//g' > /tmp/plugin-list.txt
           echo "plugin count: $(wc -l < /tmp/plugin-list.txt)"
+          cat /tmp/plugin-list.txt
+          if [ "$(wc -l < /tmp/plugin-list.txt)" -lt 10 ]; then echo '::error::插件清单解析失败，行数不足'; exit 1; fi
           while IFS= read -r pkg; do
             [ -z "$pkg" ] && continue
             case "$pkg" in
@@ -156,25 +158,26 @@ jobs:
           make defconfig
           if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y$' .config; then echo '::error::RUBY YJIT 开启'; exit 1; fi
           echo '--- verify ---'
+          : > /tmp/verify.txt
           miss=""
           while IFS= read -r pkg; do
             [ -z "$pkg" ] && continue
-            case "$pkg" in -*) continue ;; luci-i18n-*) echo "SKIP ${pkg}"; continue ;; esac
+            case "$pkg" in -*) continue ;; luci-i18n-*) echo "SKIP ${pkg" "}" ;; esac
             name="$pkg"; opt=0
             case "$pkg" in '?'*) name="${pkg#?}"; opt=1 ;; esac
             if grep -q "^CONFIG_PACKAGE_${name}=y$" .config; then
-              echo "OK   ${name}"
+              echo "OK   ${name}" | tee -a /tmp/verify.txt
             else
               where=$(find package -maxdepth 4 -type d -name "$name*" 2>/dev/null | head -2 | tr '\n' ' ')
-              echo "MISS ${name} (tree: ${where:-none})"
-              if [ "$opt" = 0 ]; then miss="$miss $name"; fi
+              echo "MISS ${name} (tree: ${where:-none})" | tee -a /tmp/verify.txt
+              if [ "$opt" = 0 ]; then miss="${miss:+$miss,}$name"; fi
             fi
           done < /tmp/plugin-list.txt
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo '::error::device not enabled'; exit 1; }
           cp /tmp/plugin-list.txt "packages-${DEVICE}.txt"
           if [ -n "$miss" ]; then
-            echo "::warning::未生效的必需包：${miss}"
-            echo "MISSING_REQUIRED=${miss}" >> "$GITHUB_ENV"
+            echo "::warning::未生效的必需包：$miss"
+            echo "MISSING_REQUIRED=$miss" >> "$GITHUB_ENV"
           else
             echo '全部上游插件已生效'
           fi
@@ -223,6 +226,7 @@ jobs:
           find "$OUT" -maxdepth 1 -type f \( -name '*zte_g7615*squashfs-sysupgrade.bin' -o -name '*zte_g7615*initramfs.itb' -o -name '*zte_g7615*.manifest' \) -exec cp {} out/ \;
           cp zwrt/.config out/config.txt 2>/dev/null
           cp zwrt/packages-${DEVICE}.txt out/plugin-list.txt 2>/dev/null
+          cp /tmp/verify.txt out/verify.txt 2>/dev/null
           KC=$(ls zwrt/build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -1)
           if [ -n "$KC" ]; then
             cp "$KC" out/kernel-config.txt
