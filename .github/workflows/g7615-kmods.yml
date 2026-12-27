@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   DEVICE: zte_g7615
@@ -106,11 +106,10 @@ jobs:
           mkdir -p out
           echo '--- bin/targets ---'
           find zwrt/bin -maxdepth 4 -type d | head -40
-          echo '--- ipk count ---'
-          find zwrt/bin -name '*.ipk' | wc -l
-          find zwrt/bin -name '*.ipk' -exec cp {} out/ \;
+          echo '--- apk count ---'
+          find zwrt/bin -name '*.apk' | wc -l
           find zwrt/bin -name '*.apk' -exec cp {} out/ \; 2>/dev/null
-          ls -lh out
+          ls -lh out | head -40
           cp zwrt/.config out/config.txt 2>/dev/null
           cp /tmp/kmods.txt out/kmod-list.txt 2>/dev/null
           tail -n 400 /tmp/build.log > out/build-log-tail.txt 2>/dev/null
@@ -118,21 +117,24 @@ jobs:
           KC=$(ls zwrt/build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -1)
           if [ -n "$KC" ]; then
             cp "$KC" out/kernel-config.txt
-            grep -E '^CONFIG_(MII|USB|USB_USBNET|USB_NET_RNDIS_HOST|USB_NET_CDCETHER|USB_NET_CDC_NCM|USB_STORAGE|USB_UAS)=' "$KC" | grep -E 'MII|USBNET|RNDIS|CDCETHER|CDC_NCM|USB_STORAGE|USB_UAS' || true
+            grep -E '^CONFIG_(MII|USB_USBNET|USB_NET_RNDIS_HOST|USB_NET_CDCETHER|USB_NET_CDC_NCM|USB_STORAGE|USB_UAS)=' "$KC" || true
           fi
-          for f in out/*.ipk; do
-            [ -f "$f" ] || continue
-            dep=$(ar p "$f" control.tar.gz 2>/dev/null | tar -xzO ./control 2>/dev/null | grep -E '^(Depends|Version|Package):' | tr '\n' ' ')
-            echo "$(basename "$f") :: $dep" >> out/kmod-deps.txt
-          done
-          head -40 out/kmod-deps.txt 2>/dev/null
           {
             echo "UPSTREAM_SHA=${UPSTREAM_SHA}"
             echo "STAMP=$(date +%y%m%d-%H%M)"
             echo '--- kmod verify ---'
             cat /tmp/kmods.txt 2>/dev/null
           } > out/build-info.txt
-          cd out && sha256sum * > SHA256SUMS.txt 2>/dev/null && cat SHA256SUMS.txt
+          mkdir -p out/kmods
+          for p in kmod-mii kmod-usb-core kmod-usb-net kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm kmod-usb-storage kmod-usb-storage-uas; do
+            cp out/${p}-*.apk out/kmods/ 2>/dev/null || echo "missing ${p}"
+          done
+          ls -lh out/kmods
+          printf '%s\n' 'G7615 USB kmod apk (kernel 7.3.10, aarch64_cortex-a53)' 'install with apk add --allow-untrusted (order: mii, usb-core, usb-net, then rndis/cdc-ether/cdc-ncm/usb-storage/usb-storage-uas)' 'alt: copy .ko into /lib/modules/7.3.10/ and run depmod -a' > out/kmods/INSTALL.txt
+          cd out && sha256sum *.apk > SHA256SUMS.txt 2>/dev/null && cat SHA256SUMS.txt
+          tar -czf g7615-usb-kmods.tar.gz kmods SHA256SUMS.txt build-info.txt kernel-config.txt kmod-list.txt
+          ls -lh g7615-usb-kmods.tar.gz
+          sha256sum g7615-usb-kmods.tar.gz > tar-sha256.txt && cat tar-sha256.txt
 
       - name: Upload artifact
         if: always()
@@ -148,11 +150,11 @@ jobs:
         run: |
           set -u
           cd out 2>/dev/null || exit 0
-          for f in *; do
+          for f in g7615-usb-kmods.tar.gz SHA256SUMS.txt tar-sha256.txt build-info.txt; do
             [ -f "$f" ] || continue
             code=000
-            for i in 1 2 3 4 5; do
-              code=$(curl -sS -m 900 -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$f" -H "filename: $f" "https://filebin.net/${FILEBIN_BIN}/$f" 2>/dev/null || echo 000)
+            for i in 1 2 3; do
+              code=$(curl -sS -m 180 -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$f" -H "filename: $f" "https://filebin.net/${FILEBIN_BIN}/$f" 2>/dev/null || echo 000)
               echo "filebin $f try$i -> $code"
               [ "$code" = "201" ] && break
               sleep 15
@@ -160,11 +162,20 @@ jobs:
           done
           echo "listing: https://filebin.net/${FILEBIN_BIN}"
 
+      - name: Publish release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out || exit 0
+          TAG="kmods-$(date +%y%m%d-%H%M)"
+          gh release create "$TAG" g7615-usb-kmods.tar.gz SHA256SUMS.txt tar-sha256.txt --title "G7615 USB kmod apk ${TAG}" --notes "8 usb kmod apk for zte_g7615 (kernel 7.3.10, aarch64_cortex-a53); install with apk add --allow-untrusted" || echo 'release failed'
+
       - name: Summary
         if: always()
         run: |
           {
-            echo '### G7615 USB kmod ipk'
+            echo '### G7615 USB kmod apk'
             echo ''
             echo "- source fxfall/ZWRT @ ${UPSTREAM_SHA}"
             echo "- download https://filebin.net/${FILEBIN_BIN}"
