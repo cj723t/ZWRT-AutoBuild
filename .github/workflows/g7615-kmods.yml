@@ -81,6 +81,14 @@ jobs:
           LOG=/tmp/build.log
           ( make -j$(nproc) toolchain/compile 2>&1 | tee -a "$LOG" ) || ( make -j2 toolchain/compile V=s 2>&1 | tee -a "$LOG" )
 
+      - name: Build target kernel
+        run: |
+          cd zwrt
+          set -o pipefail
+          LOG=/tmp/build.log
+          make -j$(nproc) target/linux/compile 2>&1 | tee -a "$LOG" || make -j2 target/linux/compile V=s 2>&1 | tee -a "$LOG"
+          ls -l build_dir/target-*/linux-zte_zx279133/linux-*/.config
+
       - name: Build kernel and kmod packages
         run: |
           cd zwrt
