@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   actions: read
 
 env:
@@ -274,6 +274,15 @@ jobs:
             done
           done
           echo "listing: https://filebin.net/$BIN"
+
+      - name: Publish release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out || exit 0
+          TAG="g7615-full-$(date +%y%m%d-%H%M)"
+          gh release create "$TAG" $(ls *zte_g7615*squashfs-sysupgrade.bin *zte_g7615*initramfs.itb SHA256SUMS.txt 2>/dev/null) --title "G7615 全量固件 ${TAG}" --notes "19 项上游插件 + USB RNDIS/CDC/USB storage 编入内核（=y）" || echo 'release failed'
 
       - name: Summary
         if: always()
