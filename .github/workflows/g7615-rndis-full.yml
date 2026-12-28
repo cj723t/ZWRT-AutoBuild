@@ -1,3 +1,4 @@
+# rebuild trigger 2026-12-28 latest upstream
 name: Build G7615 + RNDIS (upstream plugin set)
 
 on:
@@ -282,7 +283,14 @@ jobs:
         run: |
           cd out || exit 0
           TAG="g7615-full-$(date +%y%m%d-%H%M)"
-          gh release create "$TAG" $(ls *zte_g7615*squashfs-sysupgrade.bin *zte_g7615*initramfs.itb SHA256SUMS.txt 2>/dev/null) --title "G7615 全量固件 ${TAG}" --notes "19 项上游插件 + USB RNDIS/CDC/USB storage 编入内核（=y）" || echo 'release failed'
+          echo "tag=$TAG repo=$GITHUB_REPOSITORY"
+          gh --version || echo 'gh missing'
+          FILES=""
+          for f in *zte_g7615*squashfs-sysupgrade.bin *zte_g7615*initramfs.itb SHA256SUMS.txt; do
+            [ -f "$f" ] && FILES="$FILES $f"
+          done
+          echo "assets:$FILES"
+          gh release create "$TAG" $FILES --repo "$GITHUB_REPOSITORY" --title "G7615 full ${TAG}" --notes "19 upstream plugins + USB RNDIS/CDC/USB storage built into kernel" 2>&1 | tail -20 || echo 'release failed'
 
       - name: Summary
         if: always()
