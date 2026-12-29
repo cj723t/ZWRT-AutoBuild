@@ -1,4 +1,4 @@
-# rebuild trigger 2026-12-28 latest upstream
+# rebuild trigger 2026-12-29 latest upstream plugin list (nlbwmon/arpbind/autoreboot/filemanager/zte-oc/adblock/zmeshd/lusion)
 name: Build G7615 + RNDIS (upstream plugin set)
 
 on:
@@ -102,7 +102,7 @@ jobs:
             [ "$n" -gt 0 ] || echo "::warning::feed $f 未安装成功"
           done
           echo '--- probe target packages in tree and feeds ---'
-          for p in luci-app-ttyd luci-app-openclash luci-app-zte-iptv luci-app-zte-audit luci-app-fwupdate zmesh-agent luci-app-zmesh xupnpd luci-app-xupnpd luci-app-udpxy luci-app-lumen luci-app-zte-fttr curl ca-bundle; do
+          for p in luci-app-ttyd luci-app-openclash luci-app-zte-iptv luci-app-zte-oc zmeshd luci-theme-lusion luci-app-nlbwmon luci-app-adblock luci-app-filemanager luci-app-xupnpd curl ca-bundle; do
             hit=$(find package -maxdepth 4 -type d -name "$p" 2>/dev/null | head -3 | tr '\n' ' ')
             echo "PROBE $p -> ${hit:-NOT FOUND}"
           done
@@ -243,7 +243,7 @@ jobs:
             echo '--- extra dirs ---'
             ls -d zwrt/package/extra/* 2>/dev/null
             echo '--- manifest plugin lines ---'
-            grep -E 'ttyd|openclash|zte-iptv|zte-audit|fwupdate|zmesh|xupnpd|udpxy|lumen|zte-fttr|^curl|ca-bundle' out/*.manifest 2>/dev/null
+            grep -E 'ttyd|openclash|zte-iptv|zte-audit|zte-oc|fwupdate|zmesh|zmeshd|xupnpd|udpxy|lumen|zte-fttr|nlbwmon|arpbind|autoreboot|filemanager|adblock|lusion|^curl|ca-bundle' out/*.manifest 2>/dev/null
           } > out/diag.txt
           ls -lh out
           cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
@@ -290,7 +290,7 @@ jobs:
             [ -f "$f" ] && FILES="$FILES $f"
           done
           echo "assets:$FILES"
-          gh release create "$TAG" $FILES --repo "$GITHUB_REPOSITORY" --title "G7615 full ${TAG}" --notes "19 upstream plugins + USB RNDIS/CDC/USB storage built into kernel" 2>&1 | tail -20 || echo 'release failed'
+          gh release create "$TAG" $FILES --repo "$GITHUB_REPOSITORY" --title "G7615 full ${TAG}" --notes "upstream plugin set + USB RNDIS/CDC/USB storage built into kernel" 2>&1 | tail -20 || echo 'release failed'
 
       - name: Summary
         if: always()
