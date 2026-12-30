@@ -1,4 +1,4 @@
-# rebuild trigger 2026-12-29 latest upstream plugin list (nlbwmon/arpbind/autoreboot/filemanager/zte-oc/adblock/zmeshd/lusion)
+# rebuild trigger 2026-12-30 (batch 261230): upstream next + latest plugin set (adguardhome/zte-oc/nlbwmon/arpbind/autoreboot/filemanager/zmeshd/lusion)
 name: Build G7615 + RNDIS (upstream plugin set)
 
 on:
@@ -16,7 +16,7 @@ env:
   UPSTREAM_REPO: https://github.com/fxfall/ZWRT.git
   UPSTREAM_REF: next
   CFG_BASE: https://raw.githubusercontent.com/XL89757/ZWRT-AutoBuild/main
-  FILEBIN_BIN: g7615-full
+  FILEBIN_BIN: g7615-full-261230
   TZ: Asia/Shanghai
 
 jobs:
