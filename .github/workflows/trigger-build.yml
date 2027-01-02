@@ -1,0 +1,28 @@
+name: Trigger G7615 build
+# push 事件目前不会触发构建（connector 推送不计入工作流触发），改用定时轮询 + 手动 dispatch。
+# 触发条件：ci/run-flag 里的时间戳（epoch）没过期，且近 90 分无构建运行。
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+permissions:
+  actions: write
+  contents: read
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Decide and dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          exp=$(curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/ci/run-flag?v=$RANDOM" 2>/dev/null || echo 0)
+          now=$(date -u +%s)
+          echo "flag=$exp now=$now"
+          [ "${exp:-0}" -gt "$now" ] 2>/dev/null || { echo 'flag 未激活，跳过'; exit 0; }
+          since=$(date -u -d '-90 minutes' +%Y-%m-%dT%H:%M:%SZ)
+          cnt=$(gh api "repos/${{ github.repository }}/actions/workflows/g7615-rndis-full.yml/runs?per_page=30" --jq "[.workflow_runs[] | select(.created_at > \"$since\")] | length" 2>/dev/null || echo 0)
+          echo "recent_runs=$cnt since=$since"
+          [ "${cnt:-0}" -eq 0 ] 2>/dev/null || { echo '已有近期构建，跳过'; exit 0; }
+          gh workflow run g7615-rndis-full.yml --repo "${{ github.repository }}" --ref main
+          echo dispatched
