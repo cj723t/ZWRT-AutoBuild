@@ -1,0 +1,11 @@
+name: ping test
+on:
+  push:
+    paths:
+      - '.github/workflows/ping-test.yml'
+  workflow_dispatch:
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ping-ok
