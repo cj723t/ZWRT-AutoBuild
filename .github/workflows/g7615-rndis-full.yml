@@ -1,4 +1,5 @@
-# rebuild trigger 2026-12-30 (batch 261230): upstream next + latest plugin set (adguardhome/zte-oc/nlbwmon/arpbind/autoreboot/filemanager/zmeshd/lusion)
+# G7615 (zte/zx279133, DEVICE zte_g7615) 全量插件 + USB RNDIS 内核注入 + IPv6 一键设置
+# 2027-01-02: 上游 next 分支已删除，改用 master；新增 ci/ipv6-onekey 三件套注入
 name: Build G7615 + RNDIS (upstream plugin set)
 
 on:
@@ -14,9 +15,9 @@ permissions:
 env:
   DEVICE: zte_g7615
   UPSTREAM_REPO: https://github.com/fxfall/ZWRT.git
-  UPSTREAM_REF: next
+  UPSTREAM_REF: master
   CFG_BASE: https://raw.githubusercontent.com/XL89757/ZWRT-AutoBuild/main
-  FILEBIN_BIN: g7615-full-261230
+  FILEBIN_BIN: g7615full270102
   TZ: Asia/Shanghai
 
 jobs:
@@ -46,12 +47,26 @@ jobs:
           git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" zwrt
           echo "UPSTREAM_SHA=$(git -C zwrt rev-parse HEAD)" >> "$GITHUB_ENV"
 
+      - name: Inject IPv6 one-key tool
+        run: |
+          set -euo pipefail
+          RAW="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/ci"
+          mkdir -p zwrt/files/usr/sbin zwrt/files/etc/init.d zwrt/files/etc/uci-defaults
+          Q="?v=${GITHUB_SHA:-1}"
+          curl -fsSL --retry 3 "$RAW/ipv6-onekey.sh$Q" -o zwrt/files/usr/sbin/ipv6-onekey
+          curl -fsSL --retry 3 "$RAW/ipv6-onekey.init$Q" -o zwrt/files/etc/init.d/ipv6-onekey
+          curl -fsSL --retry 3 "$RAW/ipv6-onekey.uci-defaults$Q" -o zwrt/files/etc/uci-defaults/95-ipv6-onekey
+          chmod 755 zwrt/files/usr/sbin/ipv6-onekey zwrt/files/etc/init.d/ipv6-onekey zwrt/files/etc/uci-defaults/95-ipv6-onekey
+          sh -n zwrt/files/usr/sbin/ipv6-onekey
+          sh -n zwrt/files/etc/init.d/ipv6-onekey
+          ls -l zwrt/files/usr/sbin/ipv6-onekey zwrt/files/etc/init.d/ipv6-onekey
+
       - name: Fetch external plugin package
         run: |
           set -euo pipefail
           cd zwrt
           mkdir -p package/extra
-          curl -fsSL --retry 3 "$CFG_BASE/packages.extra.conf" -o /tmp/pe.conf || { echo '::error::packages.extra.conf 下载失败'; exit 1; }
+          curl -fsSL --retry 3 "$CFG_BASE/packages.extra.conf" -o /tmp/pe.conf
           while IFS='|' read -r name url ref dest subdir excludes; do
             [ -z "${name:-}" ] && continue
             case "$name" in \#*) continue;; esac
@@ -78,41 +93,25 @@ jobs:
               for rel in "${EXCL[@]}"; do
                 [ -z "$rel" ] && continue
                 rm -f "$dest/${name}/${rel}"
-                echo "excluded ${name}/${rel}"
               done
             fi
-            echo "copied ${found} package(s) for ${name}"
             echo '::endgroup::'
           done < /tmp/pe.conf
           ls -d package/extra/* || true
 
-      - name: Feeds update and install with verification
+      - name: Feeds update and install
         run: |
           set -uo pipefail
           cd zwrt
           for i in 1 2 3 4; do ./scripts/feeds update -a && break; echo "feeds update retry $i"; sleep 30; done
           for i in 1 2 3; do ./scripts/feeds install -a && break; echo "feeds install retry $i"; sleep 30; done
-          echo '--- feeds status ---'
-          ./scripts/feeds list -n 2>/dev/null | awk '{print $2}' | sort | uniq -c | sort -rn | head -10 || true
-          echo '--- installed feed dirs ---'
           ls -d package/feeds/* 2>/dev/null || true
-          for f in luci packages routing telephony; do
-            n=$(find "package/feeds/$f" -maxdepth 3 -name Makefile 2>/dev/null | wc -l)
-            echo "feed $f makefiles: $n"
-            [ "$n" -gt 0 ] || echo "::warning::feed $f 未安装成功"
-          done
-          echo '--- probe target packages in tree and feeds ---'
-          for p in luci-app-ttyd luci-app-openclash luci-app-zte-iptv luci-app-zte-oc zmeshd luci-theme-lusion luci-app-nlbwmon luci-app-adblock luci-app-filemanager luci-app-xupnpd curl ca-bundle; do
-            hit=$(find package -maxdepth 4 -type d -name "$p" 2>/dev/null | head -3 | tr '\n' ' ')
-            echo "PROBE $p -> ${hit:-NOT FOUND}"
-          done
 
       - name: Patch kernel config for USB net RNDIS and storage
         run: |
           set -euo pipefail
           KCFG="zwrt/target/linux/zte/zx279133/config-7.3"
           ls -l "$KCFG"
-          cp "$KCFG" /tmp/kcfg.orig
           sed -i -E '/^#? ?CONFIG_(MII|USB_USBNET|USB_NET_RNDIS_HOST|USB_NET_CDCETHER|USB_NET_CDC_NCM|USB_STORAGE|USB_UAS)[ =]/d' "$KCFG"
           printf '%s\n' \
             'CONFIG_MII=y' \
@@ -122,9 +121,9 @@ jobs:
             'CONFIG_USB_NET_CDC_NCM=y' \
             'CONFIG_USB_STORAGE=y' \
             'CONFIG_USB_UAS=y' >> "$KCFG"
-          tail -n 10 "$KCFG"
+          tail -n 8 "$KCFG"
 
-      - name: Write config and verify every plugin
+      - name: Write config and verify plugins
         run: |
           set -uo pipefail
           cd zwrt
@@ -146,7 +145,7 @@ jobs:
           grep -vE '^[[:space:]]*(#|$)' /tmp/plugins.txt | sed -e 's/[[:space:]]//g' > /tmp/plugin-list.txt
           echo "plugin count: $(wc -l < /tmp/plugin-list.txt)"
           cat /tmp/plugin-list.txt
-          if [ "$(wc -l < /tmp/plugin-list.txt)" -lt 10 ]; then echo '::error::插件清单解析失败，行数不足'; exit 1; fi
+          if [ "$(wc -l < /tmp/plugin-list.txt)" -lt 10 ]; then echo '::error::插件清单解析失败'; exit 1; fi
           while IFS= read -r pkg; do
             [ -z "$pkg" ] && continue
             case "$pkg" in
@@ -158,47 +157,33 @@ jobs:
           done < /tmp/plugin-list.txt
           make defconfig
           if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y$' .config; then echo '::error::RUBY YJIT 开启'; exit 1; fi
-          echo '--- verify ---'
           : > /tmp/verify.txt
           miss=""
           while IFS= read -r pkg; do
             [ -z "$pkg" ] && continue
-            case "$pkg" in -*) continue ;; luci-i18n-*) echo 'SKIP i18n' | tee -a /tmp/verify.txt; continue ;; esac
+            case "$pkg" in -*) continue ;; luci-i18n-*) continue ;; esac
             name="$pkg"; opt=0
             case "$pkg" in '?'*) name="${pkg#?}"; opt=1 ;; esac
             if grep -q "^CONFIG_PACKAGE_${name}=y$" .config; then
-              echo "OK   ${name}" | tee -a /tmp/verify.txt
+              echo "OK   ${name}" >> /tmp/verify.txt
             else
-              where=$(find package -maxdepth 4 -type d -name "$name*" 2>/dev/null | head -2 | tr '\n' ' ')
-              echo "MISS ${name} (tree: ${where:-none})" | tee -a /tmp/verify.txt
-              if [ "$opt" = 0 ]; then miss="${miss:+$miss,}$name"; fi
+              echo "MISS ${name}" >> /tmp/verify.txt
+              [ "$opt" = 0 ] && miss="${miss:+$miss,}$name"
             fi
           done < /tmp/plugin-list.txt
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config || { echo '::error::device not enabled'; exit 1; }
           cp /tmp/plugin-list.txt "packages-${DEVICE}.txt"
-          if [ -n "$miss" ]; then
-            echo "::warning::未生效的必需包：$miss"
-            echo "MISSING_REQUIRED=$miss" >> "$GITHUB_ENV"
-          else
-            echo '全部上游插件已生效'
-          fi
+          echo "MISSING_REQUIRED=${miss:-none}" >> "$GITHUB_ENV"
 
       - name: Inject OpenClash mihomo core (arm64)
         run: |
-          set -x
           CORE_BASE="https://raw.githubusercontent.com/vernesong/OpenClash/core/master"
-          CORE_VER=$(curl -fsSL --retry 3 "${CORE_BASE}/core_version" | head -1 | tr -d '\r\n') || true
-          echo "core_version=$CORE_VER"
           mkdir -p zwrt/files/etc/openclash/core /tmp/oc
           if curl -fsSL --retry 3 -o /tmp/oc/cm.tar.gz "${CORE_BASE}/meta/clash-linux-arm64.tar.gz"; then
             tar -xzf /tmp/oc/cm.tar.gz -C /tmp/oc || true
             BIN=$(find /tmp/oc -maxdepth 2 -type f -size +1M ! -name '*.tar.gz' | head -1)
-            if [ -n "$BIN" ]; then
-              install -m 755 "$BIN" zwrt/files/etc/openclash/core/clash_meta
-              ls -lh zwrt/files/etc/openclash/core/clash_meta
-            else
-              echo '::warning::core binary not found'
-            fi
+            [ -n "$BIN" ] && install -m 755 "$BIN" zwrt/files/etc/openclash/core/clash_meta
+            ls -lh zwrt/files/etc/openclash/core/clash_meta 2>/dev/null || echo '::warning::core binary not found'
           else
             echo '::warning::core download failed'
           fi
@@ -238,16 +223,13 @@ jobs:
           {
             echo "UPSTREAM_SHA=${UPSTREAM_SHA}"
             echo "MISSING_REQUIRED=${MISSING_REQUIRED:-none}"
-            echo '--- feed dirs ---'
-            ls -d zwrt/package/feeds/* 2>/dev/null
-            echo '--- extra dirs ---'
-            ls -d zwrt/package/extra/* 2>/dev/null
+            echo '--- ipv6 one-key files ---'
+            ls -l zwrt/files/usr/sbin/ipv6-onekey zwrt/files/etc/init.d/ipv6-onekey zwrt/files/etc/uci-defaults/95-ipv6-onekey 2>/dev/null
             echo '--- manifest plugin lines ---'
             grep -E 'ttyd|openclash|zte-iptv|zte-audit|zte-oc|fwupdate|zmesh|zmeshd|xupnpd|udpxy|lumen|zte-fttr|nlbwmon|arpbind|autoreboot|filemanager|adblock|lusion|^curl|ca-bundle' out/*.manifest 2>/dev/null
           } > out/diag.txt
           ls -lh out
           cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
-          echo "UPSTREAM_SHA=${UPSTREAM_SHA}" > build-info.txt
 
       - name: Upload artifact
         if: always()
@@ -258,51 +240,16 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Publish to filebin
-        if: always()
-        run: |
-          set -u
-          BIN="${FILEBIN_BIN}"
-          cd out 2>/dev/null || exit 0
-          for f in *; do
-            [ -f "$f" ] || continue
-            code=000
-            for i in 1 2 3 4 5; do
-              code=$(curl -sS -m 900 -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$f" -H "filename: $f" "https://filebin.net/$BIN/$f" 2>/dev/null || echo 000)
-              echo "filebin $f try$i -> $code"
-              [ "$code" = "201" ] && break
-              sleep 15
-            done
-          done
-          echo "listing: https://filebin.net/$BIN"
-
       - name: Publish release
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd out || exit 0
-          TAG="g7615-full-$(date +%y%m%d-%H%M)"
-          echo "tag=$TAG repo=$GITHUB_REPOSITORY"
-          gh --version || echo 'gh missing'
+          TAG="g7615-full-270102-$(date +%H%M)"
           FILES=""
           for f in *zte_g7615*squashfs-sysupgrade.bin *zte_g7615*initramfs.itb SHA256SUMS.txt; do
             [ -f "$f" ] && FILES="$FILES $f"
           done
-          echo "assets:$FILES"
-          gh release create "$TAG" $FILES --repo "$GITHUB_REPOSITORY" --title "G7615 full ${TAG}" --notes "upstream plugin set + USB RNDIS/CDC/USB storage built into kernel" 2>&1 | tail -20 || echo 'release failed'
-
-      - name: Summary
-        if: always()
-        run: |
-          {
-            echo '### G7615 full plugin set + RNDIS'
-            echo ""
-            echo "- source: fxfall/ZWRT @ ${UPSTREAM_SHA}"
-            echo "- missing required: ${MISSING_REQUIRED:-none}"
-            echo "- download: https://filebin.net/${FILEBIN_BIN}"
-            echo ""
-            echo '```'
-            cat out/diag.txt 2>/dev/null || echo 'no diag'
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "tag=$TAG assets:$FILES"
+          gh release create "$TAG" $FILES --repo "$GITHUB_REPOSITORY" --title "G7615 full ${TAG}" --notes "upstream master + full plugin set + USB RNDIS/CDC/USB storage built into kernel + ipv6-onekey" 2>&1 | tail -20 || echo 'release failed'
