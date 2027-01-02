@@ -1,0 +1,12 @@
+#!/bin/sh
+# first boot: 建 ipv6onekey 配置 + 修正脚本权限
+touch /etc/config/ipv6onekey 2>/dev/null
+uci -q get ipv6onekey.@main[0] >/dev/null 2>&1 || {
+	uci set ipv6onekey=ipv6onekey
+	uci set ipv6onekey.main=main
+	uci set ipv6onekey.main.enabled='1'
+	uci set ipv6onekey.main.mode='auto'
+	uci commit ipv6onekey
+}
+chmod 755 /usr/sbin/ipv6-onekey /etc/init.d/ipv6-onekey 2>/dev/null
+exit 0
